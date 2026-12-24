@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "diactl bridge",
+  "version": "0.1.0",
+  "description": "Lets the local diactl command drive background tabs.",
+  "minimum_chrome_version": "120",
+  "permissions": ["debugger", "tabs", "alarms", "webNavigation"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "service_worker": "background.js", "type": "module" }
+}

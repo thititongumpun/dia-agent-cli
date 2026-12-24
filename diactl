@@ -1,0 +1,715 @@
+#!/usr/bin/env python3
+"""Drive the Dia browser you already have open, in a background tab.
+
+CLI -> relay on 127.0.0.1 (started on demand) -> Dia extension -> chrome.debugger -> tab
+"""
+import argparse, base64, hmac, json, os, re, secrets, select, shutil, socket, subprocess, sys, tempfile, threading, time
+import urllib.error, urllib.request, uuid
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+CONFIG = Path.home() / '.config/diactl/config.json'
+STATE = Path.home() / '.local/state/diactl'
+WINDOWS = os.name == 'nt'
+LIMIT = 12000
+POLL_S = 20
+CALL_S = 30
+
+
+class Fail(Exception):
+    code = 1
+
+
+class Slow(Fail):
+    pass
+
+
+class Offline(Fail):
+    code = 2
+
+
+# ---------- relay ----------
+class Relay(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    disable_nagle_algorithm = True
+    token = ''
+    cond = threading.Condition()
+    queue = deque()
+    results = {}      # id -> result, or None while the caller is still waiting
+    poller = None     # only the newest poll gets commands
+    last_poll = 0.0
+
+    def log_message(self, *a):
+        pass
+
+    def reply(self, code, data=None):
+        body = b'' if data is None else json.dumps(data).encode()
+        self.send_response(code)
+        self.send_header('content-type', 'application/json')
+        self.send_header('content-length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def gone(self):
+        """True when the peer has hung up, so a command is not handed to a closed browser."""
+        try:
+            readable = select.select([self.connection], [], [], 0)[0]
+            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b''
+        except OSError:
+            return True
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get('content-length') or 0))
+        # No CORS headers and a secret header: a web page cannot reach this.
+        if not hmac.compare_digest(self.headers.get('x-dia-token') or '', self.token):
+            return self.reply(403)
+        path, _, query = self.path.partition('?')
+        if path == '/poll':
+            return self.poll(int(query.partition('=')[2] or POLL_S))
+        if path == '/request':
+            return self.request_(json.loads(body))
+        if path == '/result':
+            d = json.loads(body)
+            with self.cond:
+                if d['id'] in self.results:
+                    self.results[d['id']] = d
+                    self.cond.notify_all()
+            return self.reply(200)
+        if path == '/health':
+            cls = Relay
+            return self.reply(200, {'connected': cls.poller is not None or time.time() - cls.last_poll < 2})
+        if path == '/stop':
+            self.reply(200)
+            threading.Thread(target=self.server.shutdown).start()
+            return None
+        return self.reply(404)
+
+    def poll(self, wait):
+        cls, me, end, cmd = Relay, object(), time.time() + wait, None
+        with self.cond:
+            cls.poller = me
+            self.cond.notify_all()
+            while cls.poller is me and time.time() < end:
+                if self.queue:
+                    if not self.gone():
+                        cmd = self.queue.popleft()
+                    break
+                self.cond.wait(1)
+                if self.gone():
+                    break
+            if cls.poller is me:
+                cls.poller = None
+                cls.last_poll = 0.0 if self.gone() else time.time()
+        self.reply(200, cmd) if cmd else self.reply(204)
+
+    def request_(self, cmd):
+        cid, end = cmd['id'], time.time() + cmd.pop('wait', CALL_S)
+        with self.cond:
+            self.results[cid] = None
+            self.queue.append(cmd)
+            self.cond.notify_all()
+            while self.results[cid] is None and time.time() < end:
+                self.cond.wait(1)
+                if self.gone():
+                    break
+            res = self.results.pop(cid)
+            if cmd in self.queue:      # never let it run after the caller gave up
+                self.queue.remove(cmd)
+        self.reply(200, res or {'ok': False, 'slow': True, 'error': 'Dia did not answer in time'})
+
+
+def serve():
+    Relay.token = config()['token']
+    # On Windows, address reuse would let a second relay share the port.
+    ThreadingHTTPServer.allow_reuse_address = not WINDOWS
+    srv = ThreadingHTTPServer(('127.0.0.1', port()), Relay)
+    srv.daemon_threads = True
+    srv.serve_forever()
+
+
+# ---------- client ----------
+def config():
+    try:
+        return json.loads(CONFIG.read_text())
+    except FileNotFoundError:
+        raise Offline('not set up yet: run `diactl setup`') from None
+
+
+def port():
+    return int(os.environ.get('DIACTL_PORT') or config()['port'])
+
+
+def post(path, data=None, timeout=CALL_S + 5):
+    req = urllib.request.Request(f'http://127.0.0.1:{port()}{path}', data=json.dumps(data).encode(),
+                                 headers={'x-dia-token': config()['token']})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read() or b'null')
+
+
+def health():
+    try:
+        return post('/health', timeout=5)
+    except urllib.error.HTTPError:
+        raise Offline(f'port {port()} is used by another program or an old relay') from None
+    except OSError:
+        return None
+
+
+def connect():
+    """Start the relay if needed and wait for the extension (its worker may sleep up to 30 s)."""
+    h = health()
+    if h is None:
+        subprocess.Popen([sys.executable, __file__, 'serve'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, cwd='/',
+                         creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
+    end = time.time() + float(os.environ.get('DIACTL_CONNECT_TIMEOUT') or 35)
+    while not (h and h['connected']):
+        if time.time() > end:
+            raise Offline('Dia is not connected. Open Dia and check that "diactl bridge" is on in chrome://extensions')
+        time.sleep(.1)
+        h = health()
+
+
+def call(op, wait=CALL_S, **args):
+    d = post('/request', {'id': uuid.uuid4().hex, 'op': op, 'args': args, 'wait': wait})
+    if not d['ok']:
+        raise (Slow if d.get('slow') else Fail)(d['error'])
+    return d.get('result')
+
+
+class Session:
+    """One agent and its tabs: {tab: current, tabs: {id: opened by us?}, doc, refs}."""
+
+    def __init__(self, name):
+        self.path = STATE / (re.sub(r'[^\w.-]', '_', name) + '.json')
+        try:
+            self.data = json.loads(self.path.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            self.data = {}
+        if 'tabs' not in self.data:     # new, or from an older version
+            self.data = {}
+
+    def save(self, **data):
+        self.data = data
+        STATE.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(data))
+
+    def add(self, tabs):
+        self.save(**{**self.data, 'tabs': self.data['tabs'] | {str(t): True for t in tabs}})
+
+    def owned(self):
+        return self.data.get('tabs', {}).get(str(self.data.get('tab')), False)
+
+    @property
+    def tab(self):
+        if 'tab' not in self.data:
+            raise Fail('no tab yet: run `diactl open URL`')
+        return self.data['tab']
+
+    def cdp(self, method, wait=CALL_S, **params):
+        try:
+            return call('cdp', wait, tabId=self.tab, mine=self.owned(), method=method, params=params)
+        except Slow:
+            raise
+        except Fail as e:
+            left = [t['id'] for t in call('tabs')]
+            if self.tab not in left:
+                back = [t for t in self.data['tabs'] if int(t) in left]
+                raise Fail('the tab was closed: run ' + (f'`diactl use {back[-1]}` to go back or ' if back else '')
+                           + '`diactl open URL`') from None
+            m = re.search(r'"message":"([^"]+)"', str(e))   # chrome.debugger wraps errors in JSON
+            raise Fail(m[1] if m else str(e)) from None
+
+    def value(self, r):
+        if 'exceptionDetails' in r:
+            x = r['exceptionDetails']
+            raise Fail(x.get('exception', {}).get('description') or x['text'])
+        return r['result'].get('value')
+
+    def js(self, expression):
+        return self.value(self.cdp('Runtime.evaluate', expression=expression, returnByValue=True,
+                                   awaitPromise=True, userGesture=True))
+
+    def document(self):
+        return self.cdp('Page.getFrameTree')['frameTree']['frame']['loaderId']
+
+    def node(self, ref):
+        """Object id for a ref, if it is still the same control: pages reuse nodes, browsers reuse node ids."""
+        refs = self.data.get('refs', {})
+        key = ref.lstrip('@')
+        if key not in refs or self.data.get('doc') != self.document():
+            raise Fail(f'{ref} is stale or unknown: run `diactl snapshot` again')
+        node, *meaning = refs[key]
+        try:
+            ax = self.cdp('Accessibility.getPartialAXTree', backendNodeId=node, fetchRelatives=False)['nodes'][0]
+            if list(role_name(ax)) == meaning:
+                return self.cdp('DOM.resolveNode', backendNodeId=node)['object']['objectId']
+        except Fail as e:
+            if 'closed' in str(e):
+                raise
+        raise Fail(f'{ref} changed or left the page: run `diactl snapshot` again')
+
+    def on(self, obj, fn, *args):
+        return self.value(self.cdp('Runtime.callFunctionOn', objectId=obj, functionDeclaration=fn, returnByValue=True,
+                                   userGesture=True, arguments=[{'value': a} for a in args]))
+
+    def where(self):
+        title, url = self.js('[document.title, location.href]')
+        return f'{title} | {url}'
+
+
+def role_name(ax):
+    return ax.get('role', {}).get('value'), ' '.join(str(ax.get('name', {}).get('value') or '').split())[:150]
+
+
+# ---------- commands ----------
+def cmd_open(s, a):
+    url = a.url
+    if not re.match(r'[a-z][a-z0-9+.-]*://', url, re.I):
+        if re.match(r'(javascript|data|file|about|chrome|blob|view-source):', url, re.I):
+            raise Fail('only http and https pages can be opened')
+        url = ('http://' if re.match(r'(localhost|127\.)', url) else 'https://') + url
+    if not re.match(r'https?://', url, re.I):
+        raise Fail('only http and https pages can be opened')
+    if not (s.owned() and s.tab in [t['id'] for t in call('tabs')]):
+        release(s)
+        tab = call('open')['id']
+        s.save(tab=tab, tabs={str(tab): True})
+    before = s.document()
+    r = s.cdp('Page.navigate', url=url)
+    if r.get('errorText'):
+        raise Fail(f'{url}: {r["errorText"]}')
+    end = time.time() + 15
+    while time.time() < end:
+        try:
+            # Not "equals r's loaderId": a page that redirects at once never gets there.
+            if (not r.get('loaderId') or s.document() != before) and s.js('document.readyState') == 'complete':
+                return s.where()
+        except Fail as e:
+            if 'closed' in str(e):
+                raise
+        time.sleep(.05)
+    return s.where() + '\n(still loading after 15 s)'
+
+
+CONTROLS = {'button', 'link', 'textbox', 'searchbox', 'combobox', 'listbox', 'option', 'checkbox', 'radio', 'switch',
+            'slider', 'spinbutton', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'treeitem', 'Date',
+            'DateTime', 'InputTime', 'ColorWell', 'DisclosureTriangle'}
+
+
+def cmd_snapshot(s, a):
+    doc = s.document()
+    nodes = s.cdp('Accessibility.getFullAXTree')['nodes']
+    refs, lines = {}, []
+    for n in nodes:
+        role, name = role_name(n)
+        props = {p['name']: p['value'].get('value') for p in n.get('properties', [])}
+        if n.get('ignored') or 'backendDOMNodeId' not in n or not (
+                role in CONTROLS or role == 'heading' or props.get('editable') and props.get('focusable')):
+            continue
+        label = json.dumps(name, ensure_ascii=False)
+        if role == 'heading':
+            lines.append(f'- heading {label}')
+            continue
+        ref = f'e{len(refs) + 1}'
+        refs[ref] = [n['backendDOMNodeId'], role, name]
+        line = f'- {role} {label} [@{ref}]'
+        for p in ('checked', 'pressed', 'expanded', 'selected', 'disabled'):
+            if props.get(p) not in (None, False, 'false') or p in ('checked', 'expanded') and p in props:
+                line += f' {p}={str(props[p]).lower()}'
+        value = n.get('value', {}).get('value')
+        if value not in (None, ''):     # Chrome already masks password values here
+            line += ' value=' + json.dumps(str(value)[:150], ensure_ascii=False)
+        lines.append(line)
+    s.save(**{**s.data, 'doc': doc, 'refs': refs})
+    return cut('\n'.join([s.where(), *lines]), a.full)
+
+
+def cut(text, full):
+    if full or len(text) <= LIMIT:
+        return text
+    return text[:LIMIT] + f'\n(cut: {len(text)} characters in all, add --full or a selector)'
+
+
+# True when a press on `hit` reaches `el` (or its label) without going through another control first.
+REACHES = '''
+  const control = 'a[href],button,input,select,textarea,summary,label,' + ['button', 'link', 'tab', 'option', 'treeitem',
+    'menuitem', 'menuitemcheckbox', 'menuitemradio', 'checkbox', 'radio', 'switch', 'combobox', 'listbox', 'textbox',
+    'searchbox', 'slider', 'spinbutton'].map((x) => `[role=${x}]`);
+  const reaches = (hit, el) => [el, ...(el.labels || [])].some((goal) => {
+    for (let n = hit; n; n = n.assignedSlot || n.parentNode || n.host) {
+      if (n === goal) return true;
+      if (n.matches?.(control)) return false;
+    }
+    return false;
+  });
+'''
+
+LOCATE = '''function (scroll) {''' + REACHES + '''
+  if (scroll) this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  const r = this.getClientRects()[0];
+  if (!r || !r.width || !r.height) return { error: 'has no visible area' };
+  const at = (x, y) => {
+    let hit = document.elementFromPoint(x, y);
+    for (let n; (n = hit?.shadowRoot?.elementFromPoint(x, y)) && n !== hit; ) hit = n;
+    return hit;
+  };
+  let first;
+  // The middle of a tree item or card can be one of its children: try its corner too.
+  for (const [x, y] of [[r.x + r.width / 2, r.y + r.height / 2], [r.x + Math.min(8, r.width / 2), r.y + Math.min(8, r.height / 2)]]) {
+    const hit = at(x, y);
+    if (hit && reaches(hit, this)) return { x, y };
+    first = first || hit;
+  }
+  if (!first) return { error: 'is outside the visible page' };
+  return { error: 'is covered by ' + first.tagName.toLowerCase() + (first.id ? '#' + first.id : '') };
+}'''
+
+# The page can still move between the last look and the press, so the page itself decides at the press:
+# if it would land on anything else, none of its events get through.
+GUARD = '''function () {''' + REACHES + '''
+  const g = window.__diaGuard = { down: null, click: false };
+  const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
+  const on = (e) => {
+    const ok = reaches(e.composedPath()[0], this);
+    if (g.down === null) g.down = ok;
+    if (!g.down) { e.preventDefault(); e.stopImmediatePropagation(); }
+    else if (e.type === 'click' && ok) g.click = true;
+  };
+  types.forEach((t) => window.addEventListener(t, on, true));
+  g.off = () => { types.forEach((t) => window.removeEventListener(t, on, true)); delete window.__diaGuard; };
+}'''
+UNGUARD = '(() => { const g = window.__diaGuard; if (!g) return null; g.off(); return { down: g.down, click: g.click }; })()'
+
+
+def cmd_click(s, a):
+    obj = s.node(a.ref)
+    mouse = lambda kind, at, **kw: s.cdp('Input.dispatchMouseEvent', type=kind, x=at['x'], y=at['y'], **kw)
+
+    def locate(scroll):
+        p = s.on(obj, LOCATE, scroll)
+        if 'error' in p:
+            raise Fail(f'{a.ref} {p["error"]}')
+        return p
+
+    before = {t['id'] for t in call('tabs')}
+    seen = call('dialogs', tabId=s.tab, mine=s.owned(), accept=a.accept_dialog)
+    late = [f'since the last click: {told(d)}' for d in seen]
+    try:
+        landed = None
+        for _ in range(20):
+            p = locate(True)
+            mouse('mouseMoved', p)
+            if locate(False) != p:      # hovering moved it
+                time.sleep(.05)
+                continue
+            s.on(obj, GUARD)
+            try:
+                mouse('mousePressed', p, button='left', buttons=1, clickCount=1)
+                mouse('mouseReleased', p, button='left', clickCount=1)
+            finally:
+                try:
+                    landed = s.js(UNGUARD)
+                except Fail:
+                    landed = None       # the click already left the page
+            if not landed or landed['down']:
+                break
+        else:
+            raise Fail(f'{a.ref} keeps moving, nothing was clicked')
+        if landed and not landed['click']:
+            late.append('note: the page changed during the press, so the click may not have counted: check before retrying')
+        time.sleep(.3)      # let a navigation, dialog or new tab show up
+        seen = call('dialogs', tabId=s.tab, mine=s.owned(), accept=a.accept_dialog)
+        end = time.time() + 3
+        while a.accept_dialog and not seen and time.time() < end:
+            time.sleep(.1)
+            seen = call('dialogs', tabId=s.tab, mine=s.owned(), accept=True)
+    finally:
+        call('dialogs', tabId=s.tab, mine=s.owned(), accept=False)
+    tabs = call('tabs')
+    new = [t['id'] for t in tabs if t['id'] not in before and t.get('openedBy') == s.tab]
+    if new:
+        s.add(new)
+    out = [*late, f'clicked {a.ref}', *map(told, seen), *(f'opened a new tab: diactl use {t}' for t in new)]
+    if s.tab in [t['id'] for t in tabs]:
+        out.append(s.where())
+    return '\n'.join(out)
+
+
+def told(d):
+    return f'{d["type"]} "{d["message"]}" {"accepted" if d["accepted"] else "dismissed"}'
+
+
+FILL = '''function (text) {
+  if (this.disabled || this.readOnly) return { error: 'cannot be edited' };
+  const done = (secret) => {
+    this.dispatchEvent(new Event('input', { bubbles: true }));
+    this.dispatchEvent(new Event('change', { bubbles: true }));
+    return { value: this.value };
+  };
+  if (this.tagName === 'SELECT') {
+    const o = [...this.options].find((o) => o.label.trim() === text) || [...this.options].find((o) => o.value === text);
+    if (!o) return { error: 'has no option ' + text + '; options: ' + [...this.options].map((o) => o.label.trim()).join(', ').slice(0, 500) };
+    o.selected = true;
+    return done();
+  }
+  if (this.tagName === 'INPUT' && /^(date|time|month|week|datetime-local|color|range)$/.test(this.type)) {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(this, text);
+    return this.value === text ? done() : { error: 'does not accept ' + text };
+  }
+  if (!this.isContentEditable && !/^(INPUT|TEXTAREA)$/.test(this.tagName) || /^(checkbox|radio|file|button|submit)$/.test(this.type))
+    return { error: 'is not a text field' };
+  this.focus();
+  if (this.select) this.select(); else getSelection().selectAllChildren(this);
+  return { type: true };
+}'''
+
+
+def cmd_fill(s, a):
+    obj = s.node(a.ref)
+    r = s.on(obj, FILL, a.text)
+    if 'error' in r:
+        raise Fail(f'{a.ref} {r["error"]}')
+    if 'type' in r:
+        if a.text:
+            s.cdp('Input.insertText', text=a.text)
+        else:
+            press(s, 'Backspace')
+        got = s.on(obj, 'function () { return this.isContentEditable ? this.innerText : this.value; }')
+        if got.split() != a.text.split():
+            shown = '' if s.on(obj, "function () { return this.type === 'password'; }") else f' (it now holds {got[:200]!r})'
+            raise Fail(f'{a.ref} did not take the text as given{shown}')
+    return f'filled {a.ref}'
+
+
+KEYS = {'enter': ('Enter', 13, '\r'), 'tab': ('Tab', 9, ''), 'escape': ('Escape', 27, ''), 'space': (' ', 32, ' '),
+        'backspace': ('Backspace', 8, ''), 'delete': ('Delete', 46, ''), 'home': ('Home', 36, ''), 'end': ('End', 35, ''),
+        'pageup': ('PageUp', 33, ''), 'pagedown': ('PageDown', 34, ''), 'arrowleft': ('ArrowLeft', 37, ''),
+        'arrowup': ('ArrowUp', 38, ''), 'arrowright': ('ArrowRight', 39, ''), 'arrowdown': ('ArrowDown', 40, '')}
+MODS = {'alt': 1, 'control': 2, 'ctrl': 2, 'meta': 4, 'shift': 8}
+
+
+def press(s, combo):
+    *mods, key = combo.split('+') if len(combo) > 1 else [combo]
+    if key.lower() in KEYS:
+        name, code, text = KEYS[key.lower()]
+    elif len(key) == 1:
+        name, code, text = key, ord(key.upper()) if key.isascii() and key.isalnum() else 0, key
+    else:
+        raise Fail(f'unknown key {key}; use one character or: {", ".join(v[0].replace(" ", "Space") for v in KEYS.values())}')
+    try:
+        bits = sum({MODS[m.lower()] for m in mods})
+    except KeyError as e:
+        raise Fail(f'unknown modifier {e}') from None
+    ev = dict(key=name, windowsVirtualKeyCode=code, modifiers=bits)
+    if len(name) > 1 or name == ' ':
+        ev['code'] = 'Space' if name == ' ' else name
+    elif code:
+        ev['code'] = ('Digit' if name.isdigit() else 'Key') + name.upper()
+    if bits & 7:
+        text = ''
+    if bits == 2 and name.lower() == 'a':
+        ev['commands'] = ['selectAll']
+    s.cdp('Input.dispatchKeyEvent', type='keyDown' if text else 'rawKeyDown', text=text, **ev)
+    ev.pop('commands', None)
+    s.cdp('Input.dispatchKeyEvent', type='keyUp', **ev)
+
+
+def cmd_press(s, a):
+    press(s, a.key)
+    return f'pressed {a.key}'
+
+
+def cmd_wait(s, a):
+    if bool(a.text) == bool(a.selector):
+        raise Fail('give a text or --selector')
+    test = (f'!!document.querySelector({json.dumps(a.selector)})' if a.selector
+            else f'!!document.body?.innerText.includes({json.dumps(a.text)})')
+    end = time.time() + a.timeout
+    while not s.js(test):
+        if time.time() > end:
+            raise Fail(f'not found after {a.timeout:g} s: {a.text or a.selector}')
+        time.sleep(.1)
+    return 'found'
+
+
+def cmd_read(s, a):
+    text = s.js(f'document.querySelector({json.dumps(a.selector)})?.innerText ?? null')
+    if text is None:
+        raise Fail(f'nothing matches {a.selector}')
+    return cut(text, a.full)
+
+
+def cmd_eval(s, a):
+    return cut(json.dumps(s.js(a.js), ensure_ascii=False), a.full)
+
+
+def cmd_screenshot(s, a):
+    f = Path(a.file or tempfile.mktemp(prefix='diactl-', suffix='.png')).resolve()
+    for wait in (4, 4, CALL_S):     # on a still page Chromium can wait forever for a new frame; asking again helps
+        try:
+            f.write_bytes(base64.b64decode(s.cdp('Page.captureScreenshot', wait=wait, format='png')['data']))
+            break
+        except Slow:
+            if wait == CALL_S:
+                raise
+    return str(f)
+
+
+def cmd_tabs(s, a):
+    tabs = call('tabs')
+    if a.json:
+        return json.dumps(tabs, ensure_ascii=False)
+    return '\n'.join(f'{t["id"]}{" (mine)" if t["id"] == s.data.get("tab") else ""}{" (showing)" if t["active"] else ""}'
+                     f' {t["title"]} | {t["url"]}' for t in tabs)
+
+
+def release(s):
+    """Close the tabs we opened, and the ones they opened; only let go of a borrowed one."""
+    ours = {int(t): mine for t, mine in s.data.get('tabs', {}).items()}
+    for t in call('tabs') if ours else []:
+        if t['id'] in ours or ours.get(t.get('openedBy')):
+            call('detach', tabId=t['id'])
+            if ours.setdefault(t['id'], True):
+                call('close', tabId=t['id'])
+    s.path.unlink(missing_ok=True)
+    s.data = {}
+    return any(ours.values())
+
+
+def cmd_use(s, a):
+    tab = next((t for t in call('tabs') if t['id'] == a.id), None)
+    if not tab:
+        raise Fail(f'no tab {a.id}: see `diactl tabs`')
+    tabs = s.data.get('tabs', {})
+    if tabs.get(str(tab.get('openedBy'))):      # opened by one of ours: ours too
+        tabs = {**tabs, str(a.id): True}
+    if str(a.id) not in tabs:
+        release(s)
+        tabs = {str(a.id): False}
+    s.save(tab=a.id, tabs=tabs)
+    return s.where()
+
+
+def cmd_close(s, a):
+    if 'tab' not in s.data:
+        return 'nothing to close'
+    return 'closed' if release(s) else 'left your tab open'
+
+
+def cmd_status(s, a):
+    return 'connected to Dia'
+
+
+def cmd_stop():
+    try:
+        post('/stop', timeout=5)
+    except OSError:
+        return 'not running'
+    return 'stopped'
+
+
+def install():
+    bin_, skills = Path.home() / '.local/bin', [Path.home() / d / 'skills/diactl/SKILL.md' for d in ('.agents', '.claude')]
+    if WINDOWS:     # links need admin rights there: write launchers for cmd/PowerShell and Git Bash, copy the skill
+        files = {bin_ / 'diactl.cmd': f'@"{sys.executable}" "{ROOT / "diactl"}" %*\r\n',
+                 bin_ / 'diactl': f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "{(ROOT / "diactl").as_posix()}" "$@"\n',
+                 **dict.fromkeys(skills, (ROOT / 'SKILL.md').read_text('utf-8'))}
+        for path, text in files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(text.encode())
+        return
+    for link, target in ((bin_ / 'diactl', ROOT / 'diactl'), *((s, ROOT / 'SKILL.md') for s in skills)):
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.parent.resolve() == target.parent:      # the folder itself is a link to the project
+            continue
+        if link.exists() and link.resolve() != target:
+            raise Fail(f'{link} already exists and is not ours')
+        link.unlink(missing_ok=True)
+        link.symlink_to(target)
+
+
+def cmd_setup(a):
+    try:
+        cfg = json.loads(CONFIG.read_text())
+    except FileNotFoundError:
+        cfg = {'token': secrets.token_urlsafe(32), 'port': int(os.environ.get('DIACTL_PORT') or 9787)}
+    if a.extension_dir:
+        cfg['extension'] = str(Path(a.extension_dir).resolve())
+    elif 'extension' not in cfg:
+        home = str(Path.home())
+        if shutil.which('wslpath'):     # Dia runs on the Windows side
+            home = subprocess.run(['cmd.exe', '/c', 'echo %USERPROFILE%'], capture_output=True, text=True, cwd='/mnt/c').stdout.strip()
+            home = subprocess.run(['wslpath', home], capture_output=True, text=True, check=True).stdout.strip()
+        cfg['extension'] = home + '/diactl-extension'
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.touch(mode=0o600)
+    CONFIG.write_text(json.dumps(cfg))
+    ext = Path(cfg['extension'])
+    ext.mkdir(parents=True, exist_ok=True)
+    for f in ('manifest.json', 'background.js'):
+        shutil.copyfile(ROOT / 'extension' / f, ext / f)
+    (ext / 'config.js').write_text(f'export const TOKEN = {json.dumps(cfg["token"])};\nexport const PORT = {cfg["port"]};\n')
+    install()
+    cmd_stop()      # the next command starts a relay with the new code
+    shown = subprocess.run(['wslpath', '-w', str(ext)], capture_output=True, text=True).stdout.strip() if shutil.which('wslpath') else ext
+    note = '' if shutil.which('diactl') else f'\nAdd {Path.home() / ".local" / "bin"} to your PATH to run it as `diactl`.'
+    return f'ready. In Dia: chrome://extensions > Developer mode > Load unpacked (or reload) > {shown}{note}'
+
+
+def main():
+    ap = argparse.ArgumentParser(prog='diactl', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    env = os.environ
+    ap.add_argument('--session', default=env.get('DIACTL_SESSION') or env.get('CLAUDE_CODE_SESSION_ID') or
+                    env.get('CODEX_THREAD_ID') or env.get('T3CODE_THREAD_ID') or 'default',
+                    help='each session has its own tab (default: your agent session)')
+    sub = ap.add_subparsers(dest='cmd', required=True, metavar='COMMAND')
+
+    def add(name, help, *args):
+        p = sub.add_parser(name, help=help)
+        for names, kw in args:
+            p.add_argument(*names, **kw)
+
+    ref = (['ref'], {'help': 'from snapshot, like @e3'})
+    full = (['--full'], {'action': 'store_true', 'help': 'do not cut long output'})
+    add('open', 'open a page in your background tab', (['url'], {}))
+    add('snapshot', 'list headings and controls with refs', full)
+    add('click', 'click a ref', ref, (['--accept-dialog'], {'action': 'store_true', 'help': 'say OK to confirm()/prompt()'}))
+    add('fill', 'replace the text of a field, set a date or pick an option', ref, (['text'], {}))
+    add('press', 'press a key, like Enter or Control+a', (['key'], {}))
+    add('wait', 'wait for text or a selector', (['text'], {'nargs': '?'}), (['--selector'], {}),
+        (['--timeout'], {'type': float, 'default': 10.0}))
+    add('read', 'print page text', (['selector'], {'nargs': '?', 'default': 'body'}), full)
+    add('eval', 'run JavaScript and print the result as JSON', (['js'], {}), full)
+    add('screenshot', 'save what the tab shows as PNG', (['file'], {'nargs': '?'}))
+    add('tabs', 'list all tabs', (['--json'], {'action': 'store_true'}))
+    add('use', "work in an existing tab (the user's own: only when asked)", (['id'], {'type': int}))
+    add('close', 'close your tab', )
+    add('status', 'check the connection')
+    add('setup', 'install or update', (['--extension-dir'], {}))
+    add('serve', 'run the relay (started for you)')
+    add('stop', 'stop the relay')
+    a = ap.parse_args()
+    for out in (sys.stdout, sys.stderr):    # Windows pipes default to a legacy code page
+        out.reconfigure(encoding='utf-8')
+    try:
+        if a.cmd == 'serve':
+            return serve()
+        if a.cmd in ('stop', 'setup'):
+            print(cmd_stop() if a.cmd == 'stop' else cmd_setup(a))
+            return 0
+        connect()
+        print(globals()['cmd_' + a.cmd](Session(a.session), a))
+        return 0
+    except Fail as e:
+        print(f'diactl: {e}', file=sys.stderr)
+        return e.code
+    except OSError as e:
+        print(f'diactl: {e}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())
