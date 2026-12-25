@@ -86,7 +86,7 @@ def active_url():
 
 def setUpModule():
     global ENV, TMP, CHROME, SITE, URL, PORT
-    TMP = Path(tempfile.mkdtemp(prefix='dia-test-'))
+    TMP = Path(tempfile.mkdtemp(prefix='dia-test-')).resolve()  # full names: CI's Windows temp folder is RUNNER~1
     PORT = free_port()
     ENV = {**os.environ, 'HOME': str(TMP), 'USERPROFILE': str(TMP), 'DIACTL_PORT': str(PORT)}
     SITE = ThreadingHTTPServer(('127.0.0.1', 0), Site)
