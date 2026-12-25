@@ -547,7 +547,10 @@ def cmd_eval(s, a):
 
 
 def cmd_screenshot(s, a):
-    f = Path(a.file or tempfile.mktemp(prefix='diactl-', suffix='.png')).resolve()
+    if not a.file:      # mkstemp: only the owner can read it, the page may be a signed-in one
+        fd, a.file = tempfile.mkstemp(prefix='diactl-', suffix='.png')
+        os.close(fd)
+    f = Path(a.file).resolve()
     for wait in (4, 4, CALL_S):     # on a still page Chromium can wait forever for a new frame; asking again helps
         try:
             f.write_bytes(base64.b64decode(s.cdp('Page.captureScreenshot', wait=wait, format='png')['data']))
@@ -651,7 +654,10 @@ def cmd_setup(a):
     ext.mkdir(parents=True, exist_ok=True)
     for f in ('manifest.json', 'background.js'):
         shutil.copyfile(ROOT / 'extension' / f, ext / f)
-    (ext / 'config.js').write_text(f'export const TOKEN = {json.dumps(cfg["token"])};\nexport const PORT = {cfg["port"]};\n')
+    js = ext / 'config.js'
+    js.touch()
+    js.chmod(0o600)     # it holds the token too, also when an older version made it readable
+    js.write_text(f'export const TOKEN = {json.dumps(cfg["token"])};\nexport const PORT = {cfg["port"]};\n')
     install()
     cmd_stop()      # the next command starts a relay with the new code
     shown = subprocess.run(['wslpath', '-w', str(ext)], capture_output=True, text=True).stdout.strip() if shutil.which('wslpath') else ext
