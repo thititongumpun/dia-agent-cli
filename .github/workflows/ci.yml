@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  pull_request:
+    paths-ignore: ["**.md"]
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: End-to-end (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.10" } # the oldest version the README promises
+          - { os: ubuntu-latest, python: "3.14" }
+          - { os: windows-latest, python: "3.14" }
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      # A full Chromium: branded Chrome no longer loads unpacked extensions from the command line.
+      - name: Install Chromium
+        shell: bash
+        run: |
+          npx -y playwright@latest install --with-deps --no-shell chromium
+          if [ "$RUNNER_OS" = Windows ]; then
+            exe=$(cygpath -w "$(ls -d "$LOCALAPPDATA"/ms-playwright/chromium-*/chrome-win*/chrome.exe | tail -1)")
+          else
+            exe=$(ls -d ~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome | tail -1)
+          fi
+          echo "DIACTL_TEST_CHROME=$exe" >> "$GITHUB_ENV"
+      - run: python -m unittest discover -v tests

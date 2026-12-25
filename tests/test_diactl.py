@@ -86,7 +86,7 @@ def active_url():
 
 def setUpModule():
     global ENV, TMP, CHROME, SITE, URL, PORT
-    TMP = Path(tempfile.mkdtemp(prefix='dia-test-'))
+    TMP = Path(tempfile.mkdtemp(prefix='dia-test-')).resolve()  # full names: CI's Windows temp folder is RUNNER~1
     PORT = free_port()
     ENV = {**os.environ, 'HOME': str(TMP), 'USERPROFILE': str(TMP), 'DIACTL_PORT': str(PORT)}
     SITE = ThreadingHTTPServer(('127.0.0.1', 0), Site)
@@ -257,6 +257,14 @@ class Dia(Case):
         self.assertIn(str(f), dia('screenshot', str(f)))
         self.assertTrue(f.read_bytes().startswith(b'\x89PNG'))
 
+    def test_screenshot_without_a_name_is_private(self):
+        dia('open', URL + '/form')
+        f = Path(dia('screenshot'))
+        self.addCleanup(f.unlink)
+        self.assertTrue(f.read_bytes().startswith(b'\x89PNG'))
+        if os.name != 'nt':
+            self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+
     def test_screenshots_of_a_still_page_do_not_hang(self):
         # Chromium sometimes waits for a frame that a still page never draws; this order brings it out.
         for i in range(1, 10):
@@ -327,6 +335,11 @@ class Dia(Case):
         self.assertEqual(cfg.read_text(), before)
         if os.name != 'nt':
             self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+            js = TMP / 'ext/config.js'      # the extension's copy of the token
+            self.assertEqual(js.stat().st_mode & 0o777, 0o600)
+            js.chmod(0o644)                 # as an older version left it
+            dia('setup', '--extension-dir', str(TMP / 'ext'))
+            self.assertEqual(js.stat().st_mode & 0o777, 0o600)
         self.assertTrue((TMP / '.agents/skills/diactl/SKILL.md').is_file())
 
 
