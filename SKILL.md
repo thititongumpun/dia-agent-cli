@@ -1,6 +1,6 @@
 ---
 name: diactl
-description: Drive the user's own Dia browser (with their logins) from the shell in a background tab, without moving their mouse or raising a window. Use when a task needs a real logged-in browser page: open, read, click, fill, screenshot, or when the user says "dia" or "diactl" or asks you to use their browser without taking over.
+description: Drive the user's own Dia browser (with their logins) from the shell in a background tab, without moving their mouse or raising a window. Use when a task needs a real logged-in browser page (open, read, click, fill, screenshot), or when the user says "dia" or "diactl" or asks you to use their browser without taking over.
 ---
 
 # diactl
